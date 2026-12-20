@@ -4,6 +4,8 @@ A small open-source replacement for Razer Synapse's keybind editor for the
 **Razer Orbweaver Chroma** (USB `1532:0207`), for Windows and Linux.
 
 - Visual editor of the keypad; press a key on the device to select it
+- **Quick map:** step through keys 01–20 and map each by pressing a key or
+  combo on your keyboard
 - Remap to any key, key combo (e.g. Ctrl+Shift+F5), mouse button, or F13–F24
 - Macros (tap / press / release / delay)
 - **Hypershift** layer (hold a key for a second set of bindings)
@@ -36,6 +38,22 @@ Thumb button = LeftAlt   D-pad = arrow keys   thumb bar = Space
 ```
 
 See [config.example.toml](config.example.toml) for the file format.
+
+### Quick map
+
+Click **⚡ Quick map keys 01–20** to set up the whole keypad in one pass. The
+highlighted key gets whatever you press next on your keyboard: a key, a combo
+like Ctrl+Shift+F1, or a modifier on its own (press and release Shift). It
+then moves on to the next key.
+
+- Press the highlighted key on the Orbweaver to skip it. Press any other
+  Orbweaver key, or click one on screen, to jump to it.
+- **Back**, **Skip** and **Reset to default** do what they say.
+- **Done** keeps your changes. **Cancel** undoes everything from this quick
+  map.
+- Quick map edits whichever layer is selected, base or Hypershift.
+- While quick map is running, the Orbweaver's keys only move the highlight.
+  They don't type anything.
 
 ## Windows setup
 

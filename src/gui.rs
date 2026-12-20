@@ -19,15 +19,82 @@ const GRID: [[(&str, &str); 5]; 4] = [
 ];
 const THUMB: [(&str, &str); 6] = [
     ("Thumb", "LeftAlt"),
-    ("D-pad ▲", "Up"),
-    ("D-pad ◀", "Left"),
-    ("D-pad ▶", "Right"),
-    ("D-pad ▼", "Down"),
+    ("D-pad up", "Up"),
+    ("D-pad left", "Left"),
+    ("D-pad right", "Right"),
+    ("D-pad down", "Down"),
     ("Bar", "Space"),
 ];
 
 fn k(n: &str) -> Key {
     Key::from_name(n).expect("layout key")
+}
+
+/// The 20 main keys in order 01..20.
+fn grid_keys() -> Vec<(&'static str, Key)> {
+    GRID.iter().flatten().map(|&(l, n)| (l, k(n))).collect()
+}
+
+fn mods_to_keys(m: egui::Modifiers) -> Vec<Key> {
+    let mut v = vec![];
+    if m.ctrl {
+        v.push(k("LeftCtrl"));
+    }
+    if m.shift {
+        v.push(k("LeftShift"));
+    }
+    if m.alt {
+        v.push(k("LeftAlt"));
+    }
+    v
+}
+
+fn any_mod(m: egui::Modifiers) -> bool {
+    m.ctrl || m.shift || m.alt
+}
+
+/// A typed key (plus held modifiers) as a chord. egui reports Ctrl+C/X/V as
+/// clipboard events rather than key presses, so those are translated back.
+fn event_chord(e: &egui::Event) -> Option<Vec<Key>> {
+    match e {
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+            let kk = egui_key(*key)?;
+            let mut v = mods_to_keys(*modifiers);
+            v.push(kk);
+            Some(v)
+        }
+        egui::Event::Copy => Some(vec![k("LeftCtrl"), k("C")]),
+        egui::Event::Cut => Some(vec![k("LeftCtrl"), k("X")]),
+        egui::Event::Paste(_) => Some(vec![k("LeftCtrl"), k("V")]),
+        _ => None,
+    }
+}
+
+fn is_press(e: &egui::Event) -> bool {
+    matches!(
+        e,
+        egui::Event::Key { pressed: true, .. } | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)
+    )
+}
+
+/// Quick map: walk keys 01..20, binding each to the next key/combo typed.
+struct QuickMap {
+    index: usize,
+    /// Bindings of the layer being mapped, before we started (for Cancel).
+    snapshot: std::collections::BTreeMap<Key, Action>,
+    /// Modifiers held since they were last all released (to bind a lone Shift etc.).
+    held_mods: egui::Modifiers,
+    /// A non-modifier key was pressed while modifiers were held.
+    mods_used: bool,
+    seen_presses: u64,
+    mapped: usize,
+}
+
+enum QmCmd {
+    Goto(usize),
+    Assign(Vec<Key>),
+    Clear,
+    Finish(bool),
 }
 
 fn label_for(key: Key) -> String {
@@ -46,12 +113,28 @@ fn label_for(key: Key) -> String {
     format!("Key sending {key}")
 }
 
+/// Compact key name for the keypad buttons ("Ctrl" rather than "LeftCtrl").
+fn short_name(key: Key) -> String {
+    let n = key.name();
+    match n.as_str() {
+        "LeftCtrl" => "Ctrl".into(),
+        "LeftShift" => "Shift".into(),
+        "LeftAlt" => "Alt".into(),
+        "LeftMeta" => "Win".into(),
+        "RightCtrl" => "RCtrl".into(),
+        "RightShift" => "RShift".into(),
+        "RightAlt" => "RAlt".into(),
+        "RightMeta" => "RWin".into(),
+        _ => n,
+    }
+}
+
 fn summary(a: Option<&Action>) -> String {
     match a {
         None => "default".into(),
         Some(Action::Disabled) => "off".into(),
         Some(Action::Keys(ks)) if ks.is_empty() => "(none)".into(),
-        Some(Action::Keys(ks)) => ks.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"),
+        Some(Action::Keys(ks)) => ks.iter().map(|&k| short_name(k)).collect::<Vec<_>>().join("+"),
         Some(Action::Macro(s)) => format!("macro ({})", s.len()),
         Some(Action::Hypershift) => "Hypershift".into(),
         Some(Action::NextProfile) => "next profile".into(),
@@ -104,6 +187,8 @@ pub struct App {
     dirty_at: Option<Instant>,
     save_error: Option<String>,
     rename: Option<String>,
+    quickmap: Option<QuickMap>,
+    notice: Option<(String, Instant)>,
 }
 
 impl App {
@@ -120,6 +205,177 @@ impl App {
             dirty_at: None,
             save_error: None,
             rename: None,
+            quickmap: None,
+            notice: None,
+        }
+    }
+
+    fn start_quickmap(&mut self) {
+        let snapshot = {
+            let cfg = self.shared.config.read().unwrap();
+            let p = &cfg.profiles[cfg.active_index()];
+            if self.shift_layer { p.hypershift.clone() } else { p.keys.clone() }
+        };
+        self.shared.capture.store(true, Ordering::Relaxed);
+        self.recording = false;
+        self.rename = None;
+        self.quickmap = Some(QuickMap {
+            index: 0,
+            snapshot,
+            held_mods: Default::default(),
+            mods_used: false,
+            seen_presses: self.shared.press_counter.load(Ordering::Relaxed),
+            mapped: 0,
+        });
+        self.selected = grid_keys()[0].1;
+    }
+
+    fn quickmap_cmd(&mut self, cmd: QmCmd) {
+        let grid = grid_keys();
+        let Some(qm) = &self.quickmap else { return };
+        let index = qm.index;
+        let key = grid[index].1;
+        let goto = match cmd {
+            QmCmd::Goto(i) => i,
+            QmCmd::Assign(chord) => {
+                // Mapping a key to what it already sends is just the default.
+                let a = if chord == [key] { None } else { Some(Action::Keys(chord)) };
+                self.set_binding(key, a);
+                if let Some(qm) = &mut self.quickmap {
+                    qm.mapped += 1;
+                }
+                index + 1
+            }
+            QmCmd::Clear => {
+                self.set_binding(key, None);
+                index + 1
+            }
+            QmCmd::Finish(keep) => {
+                let qm = self.quickmap.take().unwrap();
+                self.shared.capture.store(false, Ordering::Relaxed);
+                let msg = if keep {
+                    format!("Quick map done: {} key{} mapped", qm.mapped, if qm.mapped == 1 { "" } else { "s" })
+                } else {
+                    let shift = self.shift_layer;
+                    self.with_profile(|p| *(if shift { &mut p.hypershift } else { &mut p.keys }) = qm.snapshot);
+                    self.dirty();
+                    "Quick map cancelled: changes undone".to_string()
+                };
+                self.notice = Some((msg, Instant::now()));
+                return;
+            }
+        };
+        if goto >= grid.len() {
+            self.quickmap_cmd(QmCmd::Finish(true));
+        } else if let Some(qm) = &mut self.quickmap {
+            qm.index = goto;
+            self.selected = grid[goto].1;
+        }
+    }
+
+    /// Read keyboard and device input while quick map is active.
+    fn quickmap_input(&mut self, ctx: &egui::Context) {
+        let grid = grid_keys();
+        let counter = self.shared.press_counter.load(Ordering::Relaxed);
+        let last = *self.shared.last_pressed.lock().unwrap();
+        let Some(qm) = &mut self.quickmap else { return };
+
+        // Keep keyboard focus off widgets so Space/Enter/Tab don't press buttons.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+
+        let mut cmd = None;
+
+        // Orbweaver: the highlighted key skips, another main key jumps to it.
+        if counter != qm.seen_presses {
+            qm.seen_presses = counter;
+            if let Some((key, _)) = last {
+                if key == grid[qm.index].1 {
+                    cmd = Some(QmCmd::Goto(qm.index + 1));
+                } else if let Some(i) = grid.iter().position(|g| g.1 == key) {
+                    cmd = Some(QmCmd::Goto(i));
+                }
+            }
+        }
+
+        // Keyboard: a key (with any modifiers) or a lone modifier.
+        ctx.input(|i| {
+            for e in &i.events {
+                // Any key pressed while modifiers are held means they were part of a combo.
+                if is_press(e) && (any_mod(i.modifiers) || any_mod(qm.held_mods)) {
+                    qm.mods_used = true;
+                }
+                if let Some(chord) = event_chord(e) {
+                    cmd = Some(QmCmd::Assign(chord));
+                }
+            }
+            let m = i.modifiers;
+            if any_mod(m) {
+                qm.held_mods.ctrl |= m.ctrl;
+                qm.held_mods.shift |= m.shift;
+                qm.held_mods.alt |= m.alt;
+            } else if any_mod(qm.held_mods) {
+                if !qm.mods_used && cmd.is_none() {
+                    cmd = Some(QmCmd::Assign(mods_to_keys(qm.held_mods)));
+                }
+                qm.held_mods = Default::default();
+                qm.mods_used = false;
+            }
+        });
+
+        if let Some(c) = cmd {
+            self.quickmap_cmd(c);
+        }
+    }
+
+    fn quickmap_panel(&mut self, ui: &mut egui::Ui) {
+        let grid = grid_keys();
+        let Some(qm) = &self.quickmap else { return };
+        let (label, key) = grid[qm.index];
+        let index = qm.index;
+        let current = summary(self.binding(key).as_ref());
+
+        ui.heading("Quick map");
+        ui.label(format!(
+            "Key {} of {} · {} layer",
+            index + 1,
+            grid.len(),
+            if self.shift_layer { "Hypershift" } else { "Base" }
+        ));
+        ui.add_space(16.0);
+        ui.label(RichText::new(format!("Key {label}")).size(40.0).strong().color(Color32::from_rgb(255, 160, 40)));
+        ui.label(format!("Currently: {current}"));
+        ui.add_space(16.0);
+        ui.label("Press a key or combo on your keyboard to map it here.");
+        ui.label("Press this key on the Orbweaver to skip it, or another Orbweaver key to jump to it.");
+        ui.add_space(16.0);
+
+        let mut cmd = None;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(index > 0, egui::Button::new("◀ Back")).clicked() {
+                cmd = Some(QmCmd::Goto(index - 1));
+            }
+            if ui.button("Skip ▶").clicked() {
+                cmd = Some(QmCmd::Goto(index + 1));
+            }
+            if ui.button("Reset to default").on_hover_text("Clear this key's binding and move on").clicked() {
+                cmd = Some(QmCmd::Clear);
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Done").clicked() {
+                cmd = Some(QmCmd::Finish(true));
+            }
+            if ui.button("Cancel").on_hover_text("Undo everything mapped in this quick map").clicked() {
+                cmd = Some(QmCmd::Finish(false));
+            }
+        });
+        if let Some(c) = cmd {
+            self.quickmap_cmd(c);
         }
     }
 
@@ -258,20 +514,51 @@ impl App {
         if recent {
             b = b.fill(Color32::from_rgb(40, 160, 60));
         }
-        if self.selected == key {
-            b = b.stroke(Stroke::new(2.0_f32,ui.visuals().selection.stroke.color));
+        let quick_target = self.quickmap.is_some() && self.selected == key;
+        if quick_target {
+            b = b
+                .fill(Color32::from_rgb(255, 160, 40))
+                .stroke(Stroke::new(3.0_f32, Color32::WHITE));
+        } else if self.selected == key {
+            b = b.stroke(Stroke::new(2.0_f32, ui.visuals().selection.stroke.color));
         }
-        if ui.add(b).clicked() {
-            self.selected = key;
-            self.recording = false;
+        let resp = ui.add(b);
+        if quick_target {
+            resp.scroll_to_me(None);
+        }
+        if resp.clicked() {
+            if self.quickmap.is_some() {
+                if let Some(i) = grid_keys().iter().position(|g| g.1 == key) {
+                    self.quickmap_cmd(QmCmd::Goto(i));
+                }
+            } else {
+                self.selected = key;
+                self.recording = false;
+            }
         }
     }
 
     fn device_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.shift_layer, false, "Base layer");
-            ui.selectable_value(&mut self.shift_layer, true, "Hypershift layer");
+        let idle = self.quickmap.is_none();
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.shift_layer, false, "Base layer");
+                ui.selectable_value(&mut self.shift_layer, true, "Hypershift layer");
+            });
         });
+        ui.add_space(4.0);
+        if idle {
+            let b = egui::Button::new(RichText::new("⚡ Quick map keys 01–20").strong()).min_size(Vec2::new(200.0, 28.0));
+            if ui
+                .add(b)
+                .on_hover_text("Steps through the 20 main keys; press a key on your keyboard to map each one")
+                .clicked()
+            {
+                self.start_quickmap();
+            }
+        } else {
+            ui.colored_label(Color32::from_rgb(255, 160, 40), "Quick map in progress…");
+        }
         ui.add_space(8.0);
         let sz = Vec2::new(86.0, 52.0);
         for row in GRID {
@@ -420,25 +707,7 @@ impl App {
             }
         });
         if self.recording {
-            if let Some(chord) = ui.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                        let mut v = vec![];
-                        if modifiers.ctrl {
-                            v.push(k("LeftCtrl"));
-                        }
-                        if modifiers.shift {
-                            v.push(k("LeftShift"));
-                        }
-                        if modifiers.alt {
-                            v.push(k("LeftAlt"));
-                        }
-                        v.extend(egui_key(*key));
-                        Some(v)
-                    }
-                    _ => None,
-                })
-            }) {
+            if let Some(chord) = ui.input(|i| i.events.iter().find_map(event_chord)) {
                 *keys = chord;
                 self.recording = false;
             }
@@ -592,7 +861,10 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Follow presses on the device.
         let n = self.shared.press_counter.load(Ordering::Relaxed);
-        if n != self.seen_presses {
+        if self.quickmap.is_some() {
+            self.quickmap_input(ctx);
+            self.seen_presses = n;
+        } else if n != self.seen_presses {
             self.seen_presses = n;
             if self.follow_presses && !self.recording {
                 if let Some((key, _)) = *self.shared.last_pressed.lock().unwrap() {
@@ -603,7 +875,8 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
-            self.top_bar(ui);
+            let idle = self.quickmap.is_none();
+            ui.add_enabled_ui(idle, |ui| self.top_bar(ui));
             ui.add_space(4.0);
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
@@ -611,6 +884,12 @@ impl eframe::App for App {
                 ui.label(self.shared.status());
                 if self.shared.hypershift_active.load(Ordering::Relaxed) {
                     ui.colored_label(Color32::YELLOW, "HYPERSHIFT");
+                }
+                if let Some((msg, at)) = &self.notice {
+                    if at.elapsed() < Duration::from_secs(6) {
+                        ui.separator();
+                        ui.colored_label(Color32::from_rgb(255, 160, 40), msg);
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match &self.save_error {
@@ -627,8 +906,12 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.editor(ui);
-                self.other_keys(ui);
+                if self.quickmap.is_some() {
+                    self.quickmap_panel(ui);
+                } else {
+                    self.editor(ui);
+                    self.other_keys(ui);
+                }
             });
         });
 

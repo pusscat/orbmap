@@ -29,6 +29,8 @@ pub struct Shared {
     pub last_pressed: Mutex<Option<(Key, Instant)>>,
     pub press_counter: AtomicU64,
     pub hypershift_active: AtomicBool,
+    /// When true, device keys are only recorded (for the GUI's quick map), never emitted.
+    pub capture: AtomicBool,
     /// Human-readable backend status.
     pub status: Mutex<String>,
 }
@@ -41,6 +43,7 @@ impl Shared {
             last_pressed: Mutex::new(None),
             press_counter: AtomicU64::new(0),
             hypershift_active: AtomicBool::new(false),
+            capture: AtomicBool::new(false),
             status: Mutex::new("Starting…".into()),
         })
     }
@@ -157,6 +160,11 @@ impl Engine {
             KeyState::Down => {
                 *self.shared.last_pressed.lock().unwrap() = Some((key, Instant::now()));
                 self.shared.press_counter.fetch_add(1, Ordering::Relaxed);
+
+                if self.shared.capture.load(Ordering::Relaxed) {
+                    self.active.insert(key, Active::Nothing);
+                    return;
+                }
 
                 let active = match self.lookup(key) {
                     None => {
@@ -320,6 +328,21 @@ mod tests {
         assert_eq!(drain(&rx), vec![(k("LeftShift"), KeyState::Down)]);
         e.handle(k("X"), KeyState::Up);
         assert_eq!(drain(&rx), vec![(k("LeftShift"), KeyState::Up)]);
+    }
+
+    #[test]
+    fn capture_records_but_emits_nothing() {
+        let (mut e, rx) = setup(Profile::new("P"));
+        e.shared.capture.store(true, Ordering::Relaxed);
+        e.handle(k("Q"), KeyState::Down);
+        e.handle(k("Q"), KeyState::Down);
+        e.handle(k("Q"), KeyState::Up);
+        assert!(drain(&rx).is_empty());
+        assert_eq!(e.shared.last_pressed.lock().unwrap().map(|(k, _)| k), Some(k("Q")));
+        assert_eq!(e.shared.press_counter.load(Ordering::Relaxed), 1);
+        e.shared.capture.store(false, Ordering::Relaxed);
+        e.handle(k("Q"), KeyState::Down);
+        assert_eq!(drain(&rx), vec![(k("Q"), KeyState::Down)]);
     }
 
     #[test]
