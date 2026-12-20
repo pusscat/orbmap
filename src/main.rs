@@ -21,9 +21,37 @@ USAGE:
     orbmap config-path                print the default config file location
 ";
 
+/// Print a diagnostic line. Never panics, even when stderr is gone (window mode).
+pub fn log(msg: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "orbmap: {msg}");
+}
+
+/// Record panics in orbmap.log next to the config, since the window has no console.
+fn install_panic_log() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let path = Config::default_path().with_file_name("orbmap.log");
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&path));
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let secs = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let _ = writeln!(
+                f,
+                "[unix time {secs}] orbmap {} panicked: {info}",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    install_panic_log();
     if let Err(e) = real_main() {
-        eprintln!("orbmap: {e:#}");
+        log(format!("{e:#}"));
         std::process::exit(1);
     }
 }
@@ -75,7 +103,7 @@ fn run_headless(path: PathBuf) -> Result<()> {
     hide_own_console();
 
     let cfg = Config::load_or_create(&path)?;
-    eprintln!("orbmap: using {}", path.display());
+    log(format!("using {}", path.display()));
     let shared = Shared::new(cfg);
     backend::start(shared.clone())?;
 
@@ -89,9 +117,9 @@ fn run_headless(path: PathBuf) -> Result<()> {
             match Config::load_or_create(&path) {
                 Ok(c) => {
                     *shared.config.write().unwrap() = c;
-                    eprintln!("orbmap: config reloaded");
+                    log("config reloaded");
                 }
-                Err(e) => eprintln!("orbmap: config not reloaded: {e:#}"),
+                Err(e) => log(format!("config not reloaded: {e:#}")),
             }
         }
     }
@@ -101,11 +129,21 @@ fn run_headless(path: PathBuf) -> Result<()> {
 /// (Kept as a console app so `orbmap run`/`devices` still print to a terminal.)
 #[cfg(windows)]
 fn hide_own_console() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
     unsafe {
         let mut pids = [0u32; 2];
         if GetConsoleProcessList(pids.as_mut_ptr(), 2) == 1 {
             FreeConsole();
+            // The old console handle numbers are now free, and Windows hands them
+            // out again (e.g. to Interception's device handles). Clear the std
+            // handles so later prints are dropped instead of written to whatever
+            // reuses those numbers.
+            for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetStdHandle(h, std::ptr::null_mut());
+            }
         }
     }
 }

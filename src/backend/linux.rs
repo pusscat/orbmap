@@ -66,7 +66,7 @@ impl Output for LinuxOutput {
             &mut self.kbd
         };
         if let Err(e) = dev.emit(&[ev]) {
-            eprintln!("orbmap: uinput write failed: {e}");
+            crate::log(format!("uinput write failed: {e}"));
         }
     }
 }

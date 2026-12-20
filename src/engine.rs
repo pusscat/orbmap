@@ -52,7 +52,7 @@ impl Shared {
         let s = s.into();
         let mut cur = self.status.lock().unwrap();
         if *cur != s {
-            eprintln!("orbmap: {s}");
+            crate::log(&s);
             *cur = s;
         }
     }
