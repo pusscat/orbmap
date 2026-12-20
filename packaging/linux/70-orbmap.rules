@@ -1,0 +1,7 @@
+# Let the logged-in user use the Orbweaver Chroma and create virtual input
+# devices, so orbmap does not need root.
+# Install:  sudo cp 70-orbmap.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
+# (Must sort before 73-seat-late.rules for uaccess to apply — hence "70-".)
+
+SUBSYSTEM=="input", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0207", TAG+="uaccess"
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

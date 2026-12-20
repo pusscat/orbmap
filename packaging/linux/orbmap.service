@@ -1,0 +1,12 @@
+# systemd *user* service: remap in the background after login.
+# Install:  cp orbmap.service ~/.config/systemd/user/ && systemctl --user enable --now orbmap
+[Unit]
+Description=orbmap Orbweaver keybind remapper
+
+[Service]
+ExecStart=%h/.local/bin/orbmap run
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

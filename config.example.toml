@@ -1,0 +1,46 @@
+# orbmap example config.
+# Location: Windows %APPDATA%\orbmap\config.toml, Linux ~/.config/orbmap/config.toml
+#
+# Bindings are keyed by the key the Orbweaver Chroma sends out of the box:
+#
+#   01 Grave     02 1   03 2   04 3   05 4
+#   06 Tab       07 Q   08 W   09 E   10 R
+#   11 CapsLock  12 A   13 S   14 D   15 F
+#   16 LeftShift 17 Z   18 X   19 C   20 V
+#   Thumb button = LeftAlt, D-pad = Up/Down/Left/Right, thumb bar = Space
+#
+# Keys without a binding pass through unchanged.
+# Actions:
+#   { keys = ["F13"] }                 simple remap
+#   { keys = ["LeftCtrl", "C"] }       combo, held while the key is held
+#   "disabled"                         do nothing
+#   "hypershift"                       hold to use the [profile.hypershift] layer
+#   "next_profile"                     cycle profiles
+#   { profile = "Name" }               switch to a profile
+#   { macro = [ { tap = "H" }, { delay = 100 }, { press = "LeftShift" }, { tap = "I" }, { release = "LeftShift" } ] }
+#
+# Key names: A-Z, 0-9, F1-F24, Esc, Tab, CapsLock, LeftShift, LeftCtrl, LeftAlt, LeftMeta,
+# Right*, Space, Enter, Backspace, Up/Down/Left/Right, Home, End, PageUp, PageDown, Insert,
+# Delete, KP0-KP9, KPPlus, KPMinus, KPMultiply, KPDivide, KPEnter, Mute, VolumeUp, VolumeDown,
+# PlayPause, NextTrack, PrevTrack, MouseLeft, MouseRight, MouseMiddle, MouseBack, MouseForward,
+# or "code:N" for a raw Linux key code.
+
+devices = ["1532:0207"]
+active_profile = "Default"
+
+[[profile]]
+name = "Default"
+
+[profile.keys]
+Grave = { keys = ["Esc"] }
+1 = { keys = ["F13"] }
+CapsLock = "hypershift"
+Space = { keys = ["MouseLeft"] }
+
+[profile.hypershift]
+Tab = "next_profile"
+Q = { keys = ["LeftCtrl", "Z"] }
+W = { macro = [ { tap = "G" }, { delay = 50 }, { tap = "G" } ] }
+
+[[profile]]
+name = "Plain"
