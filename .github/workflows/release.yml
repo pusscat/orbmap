@@ -88,7 +88,7 @@ jobs:
              src/packaging/windows/GETTING-STARTED.txt "$DIR/"
           curl -fsSL -o interception.zip \
             https://github.com/oblitum/Interception/releases/download/v1.0.1/Interception.zip
-          unzip -q interception.zip -d interception
+          7z x -ointerception interception.zip > /dev/null   # no unzip on Windows runners
           cp interception/Interception/library/x64/interception.dll "$DIR/"
           cp "interception/Interception/licenses/non-commercial-usage/LGPL 3.0.txt" \
              "$DIR/LICENSE-interception-LGPL-3.0.txt"
