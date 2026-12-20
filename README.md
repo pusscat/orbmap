@@ -85,6 +85,17 @@ by pressing them on the device. For that, stop the service with
 The GUI needs OpenGL and the usual X11/Wayland libraries. On Debian or Ubuntu
 that's `libxkbcommon-x11-0 libgl1`, which are usually already installed.
 
+## Releases
+
+Prebuilt Linux and Windows binaries are on the
+[releases page](https://github.com/pusscat/orbmap/releases). Pushing a `v*`
+tag builds both and attaches them to that release
+([.github/workflows/release.yml](.github/workflows/release.yml)).
+
+```sh
+git tag -a v0.2.0 -m "orbmap v0.2.0" && git push origin v0.2.0
+```
+
 ## Building
 
 Install Rust from <https://rustup.rs>, then:

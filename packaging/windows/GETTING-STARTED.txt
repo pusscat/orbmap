@@ -1,0 +1,25 @@
+orbmap for Windows (x64)
+========================
+
+1. Quit or uninstall Razer Synapse, so it and orbmap don't both remap keys.
+
+2. Install the Interception driver (one time; needs admin and a reboot):
+     - Download Interception.zip from
+       https://github.com/oblitum/Interception/releases/latest
+     - In an administrator terminal, inside the extracted folder, run:
+         "command line installer\install-interception.exe" /install
+     - Reboot.
+
+3. Run orbmap.exe (keep interception.dll in the same folder).
+   Press a key on the Orbweaver; the status bar should say "Remapping active".
+
+To start at login: Win+R, type shell:startup, and create a shortcut there to
+   "<this folder>\orbmap.exe" run
+(Don't run the editor window and "run" at the same time.)
+
+Your keybinds are saved to %APPDATA%\orbmap\config.toml.
+Full documentation: https://github.com/pusscat/orbmap
+
+Licenses: orbmap is BSD 3-Clause (LICENSE). interception.dll is from
+https://github.com/oblitum/Interception and is distributed under the
+LGPL 3.0 (LICENSE-interception-LGPL-3.0.txt); its source is available there.

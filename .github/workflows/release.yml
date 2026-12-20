@@ -1,0 +1,106 @@
+name: release
+
+# Builds Linux and Windows binaries and attaches them to the GitHub release.
+# Runs when a v* tag is pushed, or by hand for an existing tag
+# (Actions tab → release → Run workflow). A platform whose asset is already on
+# the release is skipped, so re-running only fills in what's missing.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+  REPO: ${{ github.repository }}
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux-x64
+            ext: tar.gz
+          - os: windows-latest
+            name: windows-x64
+            ext: zip
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check whether this asset is already released
+        run: |
+          d="orbmap-${TAG}-${{ matrix.name }}"
+          echo "DIR=$d" >> "$GITHUB_ENV"
+          echo "ASSET=$d.${{ matrix.ext }}" >> "$GITHUB_ENV"
+          if gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null \
+               | grep -qx "$d.${{ matrix.ext }}"; then
+            echo "$d.${{ matrix.ext }} is already on the release; skipping."
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+
+      # This repository uses SHA-256 object IDs, which actions/checkout doesn't
+      # handle; a plain clone detects the format by itself.
+      - name: Check out ${{ env.TAG }}
+        if: env.SKIP != '1'
+        run: |
+          git clone --depth 1 --branch "$TAG" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" src
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.SKIP != '1'
+
+      - name: Test
+        if: env.SKIP != '1'
+        working-directory: src
+        run: cargo test --release --locked
+
+      - name: Build
+        if: env.SKIP != '1'
+        working-directory: src
+        run: cargo build --release --locked
+
+      - name: Package (Linux)
+        if: env.SKIP != '1' && runner.os == 'Linux'
+        run: |
+          mkdir -p "$DIR"
+          cp src/target/release/orbmap src/LICENSE src/README.md "$DIR/"
+          cp -r src/packaging/linux "$DIR/packaging"
+          tar czf "$ASSET" "$DIR"
+
+      - name: Package (Windows)
+        if: env.SKIP != '1' && runner.os == 'Windows'
+        run: |
+          mkdir -p "$DIR"
+          cp src/target/release/orbmap.exe src/LICENSE src/README.md \
+             src/packaging/windows/GETTING-STARTED.txt "$DIR/"
+          curl -fsSL -o interception.zip \
+            https://github.com/oblitum/Interception/releases/download/v1.0.1/Interception.zip
+          unzip -q interception.zip -d interception
+          cp interception/Interception/library/x64/interception.dll "$DIR/"
+          cp "interception/Interception/licenses/non-commercial-usage/LGPL 3.0.txt" \
+             "$DIR/LICENSE-interception-LGPL-3.0.txt"
+          7z a -tzip "$ASSET" "$DIR" > /dev/null
+
+      - name: Upload to release
+        if: env.SKIP != '1'
+        run: |
+          if ! gh release view "$TAG" --repo "$REPO" > /dev/null 2>&1; then
+            # The other platform's job may create it at the same moment.
+            gh release create "$TAG" --repo "$REPO" --title "orbmap $TAG" --generate-notes \
+              || gh release view "$TAG" --repo "$REPO" > /dev/null
+          fi
+          sha256sum "$ASSET" | tee "$ASSET.sha256"
+          gh release upload "$TAG" --repo "$REPO" "$ASSET" "$ASSET.sha256"
