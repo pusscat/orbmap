@@ -35,6 +35,8 @@ jobs:
           - os: windows-latest
             name: windows-x64
             ext: zip
+            # Static C runtime so the .exe runs without the VC++ redistributable.
+            rustflags: -C target-feature=+crt-static
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -70,6 +72,8 @@ jobs:
       - name: Build
         if: env.SKIP != '1'
         working-directory: src
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked
 
       - name: Package (Linux)
