@@ -133,7 +133,7 @@ tag builds both and attaches them to that release
 ([.github/workflows/release.yml](.github/workflows/release.yml)).
 
 ```sh
-git tag -a v0.2.0 -m "orbmap v0.2.0" && git push origin v0.2.0
+git tag -a v0.3.0 -m "orbmap v0.3.0" && git push origin v0.3.0
 ```
 
 ## Building

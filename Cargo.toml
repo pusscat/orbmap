@@ -1,6 +1,6 @@
 [package]
 name = "orbmap"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "Open-source keybind remapper for the Razer Orbweaver Chroma and Corsair Scimitar (Windows + Linux)"
 license = "BSD-3-Clause"
