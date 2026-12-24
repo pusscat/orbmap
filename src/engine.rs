@@ -3,7 +3,7 @@
 //! Backends feed physical key events in; the engine decides what to emit and
 //! sends output events to the backend's output thread.
 
-use crate::config::{Action, Config, MacroStep};
+use crate::config::{Action, Config, DeviceKind, MacroStep};
 use crate::keys::Key;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,16 +19,19 @@ pub enum KeyState {
 }
 
 pub type KeyEvent = (Key, KeyState);
+/// A physical key event from one of the devices.
+pub type DeviceEvent = (DeviceKind, Key, KeyState);
 
 /// State shared between the GUI / CLI, the engine and the backend.
 pub struct Shared {
     pub config: RwLock<Config>,
     /// When false, everything passes through unchanged.
     pub enabled: AtomicBool,
-    /// Last physical key pressed on the device (for the GUI's "press a key to select").
-    pub last_pressed: Mutex<Option<(Key, Instant)>>,
+    /// Last physical key pressed on a device (for the GUI's "press a key to select").
+    pub last_pressed: Mutex<Option<(DeviceKind, Key, Instant)>>,
     pub press_counter: AtomicU64,
-    pub hypershift_active: AtomicBool,
+    /// Per device, indexed by `DeviceKind::index`.
+    pub hypershift_active: [AtomicBool; 2],
     /// When true, device keys are only recorded (for the GUI's quick map), never emitted.
     pub capture: AtomicBool,
     /// Human-readable backend status.
@@ -42,9 +45,9 @@ impl Shared {
             enabled: AtomicBool::new(true),
             last_pressed: Mutex::new(None),
             press_counter: AtomicU64::new(0),
-            hypershift_active: AtomicBool::new(false),
+            hypershift_active: [AtomicBool::new(false), AtomicBool::new(false)],
             capture: AtomicBool::new(false),
-            status: Mutex::new("Starting…".into()),
+            status: Mutex::new("Startingâ€¦".into()),
         })
     }
 
@@ -82,14 +85,14 @@ pub fn spawn_output(mut sink: impl Output) -> Sender<KeyEvent> {
 }
 
 /// Start the engine thread. Returns the sender backends push physical events into.
-pub fn spawn_engine(shared: Arc<Shared>, out: Sender<KeyEvent>) -> Sender<KeyEvent> {
-    let (tx, rx) = channel::<KeyEvent>();
+pub fn spawn_engine(shared: Arc<Shared>, out: Sender<KeyEvent>) -> Sender<DeviceEvent> {
+    let (tx, rx) = channel::<DeviceEvent>();
     std::thread::Builder::new()
         .name("orbmap-engine".into())
         .spawn(move || {
             let mut e = Engine::new(shared, out);
-            for (k, s) in rx {
-                e.handle(k, s);
+            for (d, k, s) in rx {
+                e.handle(d, k, s);
             }
         })
         .expect("spawn engine thread");
@@ -106,15 +109,16 @@ enum Active {
 pub struct Engine {
     shared: Arc<Shared>,
     out: Sender<KeyEvent>,
-    active: HashMap<Key, Active>,
-    /// How many physical keys hold each output key down.
+    active: HashMap<(DeviceKind, Key), Active>,
+    /// How many physical keys hold each output key down (across devices).
     held: HashMap<Key, u32>,
-    hypershift: u32,
+    /// Hypershift keys held, per device.
+    hypershift: [u32; 2],
 }
 
 impl Engine {
     pub fn new(shared: Arc<Shared>, out: Sender<KeyEvent>) -> Self {
-        Engine { shared, out, active: HashMap::new(), held: HashMap::new(), hypershift: 0 }
+        Engine { shared, out, active: HashMap::new(), held: HashMap::new(), hypershift: [0; 2] }
     }
 
     fn press(&mut self, k: Key) {
@@ -138,13 +142,13 @@ impl Engine {
         }
     }
 
-    fn lookup(&self, key: Key) -> Option<Action> {
+    fn lookup(&self, dev: DeviceKind, key: Key) -> Option<Action> {
         if !self.shared.enabled.load(Ordering::Relaxed) {
             return None;
         }
         let cfg = self.shared.config.read().unwrap();
-        let p = cfg.active()?;
-        if self.hypershift > 0 {
+        let p = cfg.device(dev).active()?;
+        if self.hypershift[dev.index()] > 0 {
             if let Some(a) = p.hypershift.get(&key) {
                 return Some(a.clone());
             }
@@ -152,21 +156,22 @@ impl Engine {
         p.keys.get(&key).cloned()
     }
 
-    pub fn handle(&mut self, key: Key, mut state: KeyState) {
-        if state == KeyState::Down && self.active.contains_key(&key) {
+    pub fn handle(&mut self, dev: DeviceKind, key: Key, mut state: KeyState) {
+        let id = (dev, key);
+        if state == KeyState::Down && self.active.contains_key(&id) {
             state = KeyState::Repeat; // Windows reports auto-repeat as repeated "down"
         }
         match state {
             KeyState::Down => {
-                *self.shared.last_pressed.lock().unwrap() = Some((key, Instant::now()));
+                *self.shared.last_pressed.lock().unwrap() = Some((dev, key, Instant::now()));
                 self.shared.press_counter.fetch_add(1, Ordering::Relaxed);
 
                 if self.shared.capture.load(Ordering::Relaxed) {
-                    self.active.insert(key, Active::Nothing);
+                    self.active.insert(id, Active::Nothing);
                     return;
                 }
 
-                let active = match self.lookup(key) {
+                let active = match self.lookup(dev, key) {
                     None => {
                         self.press(key);
                         Active::Keys(vec![key])
@@ -183,12 +188,13 @@ impl Engine {
                         Active::Nothing
                     }
                     Some(Action::Hypershift) => {
-                        self.hypershift += 1;
-                        self.shared.hypershift_active.store(true, Ordering::Relaxed);
+                        self.hypershift[dev.index()] += 1;
+                        self.shared.hypershift_active[dev.index()].store(true, Ordering::Relaxed);
                         Active::Hypershift
                     }
                     Some(Action::NextProfile) => {
                         let mut cfg = self.shared.config.write().unwrap();
+                        let cfg = cfg.device_mut(dev);
                         if !cfg.profiles.is_empty() {
                             let i = (cfg.active_index() + 1) % cfg.profiles.len();
                             cfg.active_profile = cfg.profiles[i].name.clone();
@@ -197,32 +203,32 @@ impl Engine {
                     }
                     Some(Action::Profile(name)) => {
                         let mut cfg = self.shared.config.write().unwrap();
+                        let cfg = cfg.device_mut(dev);
                         if cfg.profiles.iter().any(|p| p.name == name) {
                             cfg.active_profile = name;
                         }
                         Active::Nothing
                     }
                 };
-                self.active.insert(key, active);
+                self.active.insert(id, active);
             }
             KeyState::Repeat => {
-                if let Some(Active::Keys(ks)) = self.active.get(&key) {
+                if let Some(Active::Keys(ks)) = self.active.get(&id) {
                     if let Some(&last) = ks.last() {
                         let _ = self.out.send((last, KeyState::Repeat));
                     }
                 }
             }
-            KeyState::Up => match self.active.remove(&key) {
+            KeyState::Up => match self.active.remove(&id) {
                 Some(Active::Keys(ks)) => {
                     for &k in ks.iter().rev() {
                         self.release(k);
                     }
                 }
                 Some(Active::Hypershift) => {
-                    self.hypershift = self.hypershift.saturating_sub(1);
-                    self.shared
-                        .hypershift_active
-                        .store(self.hypershift > 0, Ordering::Relaxed);
+                    let h = &mut self.hypershift[dev.index()];
+                    *h = h.saturating_sub(1);
+                    self.shared.hypershift_active[dev.index()].store(*h > 0, Ordering::Relaxed);
                 }
                 Some(Active::Nothing) => {}
                 // Key was already down when we started: let its release through.
@@ -265,12 +271,17 @@ mod tests {
     use super::*;
     use crate::config::Profile;
 
+    const O: DeviceKind = DeviceKind::Orbweaver;
+    const S: DeviceKind = DeviceKind::Scimitar;
+
     fn k(n: &str) -> Key {
         Key::from_name(n).unwrap()
     }
 
     fn setup(p: Profile) -> (Engine, Receiver<KeyEvent>) {
-        let cfg = Config { devices: vec![], active_profile: p.name.clone(), profiles: vec![p] };
+        let mut cfg = Config::default();
+        cfg.orbweaver.active_profile = p.name.clone();
+        cfg.orbweaver.profiles = vec![p];
         let (tx, rx) = channel();
         (Engine::new(Shared::new(cfg), tx), rx)
     }
@@ -284,11 +295,11 @@ mod tests {
         let mut p = Profile::new("P");
         p.keys.insert(k("Tab"), Action::Keys(vec![k("LeftCtrl"), k("C")]));
         let (mut e, rx) = setup(p);
-        e.handle(k("A"), KeyState::Down);
-        e.handle(k("A"), KeyState::Up);
+        e.handle(O, k("A"), KeyState::Down);
+        e.handle(O, k("A"), KeyState::Up);
         assert_eq!(drain(&rx), vec![(k("A"), KeyState::Down), (k("A"), KeyState::Up)]);
-        e.handle(k("Tab"), KeyState::Down);
-        e.handle(k("Tab"), KeyState::Up);
+        e.handle(O, k("Tab"), KeyState::Down);
+        e.handle(O, k("Tab"), KeyState::Up);
         assert_eq!(
             drain(&rx),
             vec![
@@ -307,12 +318,12 @@ mod tests {
         p.keys.insert(k("Q"), Action::Keys(vec![k("1")]));
         p.hypershift.insert(k("Q"), Action::Keys(vec![k("F1")]));
         let (mut e, rx) = setup(p);
-        e.handle(k("CapsLock"), KeyState::Down);
-        e.handle(k("Q"), KeyState::Down);
-        e.handle(k("CapsLock"), KeyState::Up); // released before Q
-        e.handle(k("Q"), KeyState::Up);
+        e.handle(O, k("CapsLock"), KeyState::Down);
+        e.handle(O, k("Q"), KeyState::Down);
+        e.handle(O, k("CapsLock"), KeyState::Up); // released before Q
+        e.handle(O, k("Q"), KeyState::Up);
         assert_eq!(drain(&rx), vec![(k("F1"), KeyState::Down), (k("F1"), KeyState::Up)]);
-        e.handle(k("Q"), KeyState::Down);
+        e.handle(O, k("Q"), KeyState::Down);
         assert_eq!(drain(&rx), vec![(k("1"), KeyState::Down)]);
     }
 
@@ -322,11 +333,11 @@ mod tests {
         p.keys.insert(k("Z"), Action::Keys(vec![k("LeftShift")]));
         p.keys.insert(k("X"), Action::Keys(vec![k("LeftShift")]));
         let (mut e, rx) = setup(p);
-        e.handle(k("Z"), KeyState::Down);
-        e.handle(k("X"), KeyState::Down);
-        e.handle(k("Z"), KeyState::Up);
+        e.handle(O, k("Z"), KeyState::Down);
+        e.handle(O, k("X"), KeyState::Down);
+        e.handle(O, k("Z"), KeyState::Up);
         assert_eq!(drain(&rx), vec![(k("LeftShift"), KeyState::Down)]);
-        e.handle(k("X"), KeyState::Up);
+        e.handle(O, k("X"), KeyState::Up);
         assert_eq!(drain(&rx), vec![(k("LeftShift"), KeyState::Up)]);
     }
 
@@ -334,14 +345,14 @@ mod tests {
     fn capture_records_but_emits_nothing() {
         let (mut e, rx) = setup(Profile::new("P"));
         e.shared.capture.store(true, Ordering::Relaxed);
-        e.handle(k("Q"), KeyState::Down);
-        e.handle(k("Q"), KeyState::Down);
-        e.handle(k("Q"), KeyState::Up);
+        e.handle(O, k("Q"), KeyState::Down);
+        e.handle(O, k("Q"), KeyState::Down);
+        e.handle(O, k("Q"), KeyState::Up);
         assert!(drain(&rx).is_empty());
-        assert_eq!(e.shared.last_pressed.lock().unwrap().map(|(k, _)| k), Some(k("Q")));
+        assert_eq!(e.shared.last_pressed.lock().unwrap().map(|(_, k, _)| k), Some(k("Q")));
         assert_eq!(e.shared.press_counter.load(Ordering::Relaxed), 1);
         e.shared.capture.store(false, Ordering::Relaxed);
-        e.handle(k("Q"), KeyState::Down);
+        e.handle(O, k("Q"), KeyState::Down);
         assert_eq!(drain(&rx), vec![(k("Q"), KeyState::Down)]);
     }
 
@@ -350,10 +361,41 @@ mod tests {
         let mut p = Profile::new("P");
         p.keys.insert(k("W"), Action::Disabled);
         let (mut e, rx) = setup(p);
-        e.handle(k("W"), KeyState::Down);
-        e.handle(k("W"), KeyState::Up);
-        e.handle(k("E"), KeyState::Down);
-        e.handle(k("E"), KeyState::Down); // windows-style repeat
+        e.handle(O, k("W"), KeyState::Down);
+        e.handle(O, k("W"), KeyState::Up);
+        e.handle(O, k("E"), KeyState::Down);
+        e.handle(O, k("E"), KeyState::Down); // windows-style repeat
         assert_eq!(drain(&rx), vec![(k("E"), KeyState::Down), (k("E"), KeyState::Repeat)]);
+    }
+
+    #[test]
+    fn devices_have_separate_bindings_and_hypershift() {
+        let mut p = Profile::new("P");
+        p.keys.insert(k("1"), Action::Keys(vec![k("F1")]));
+        p.keys.insert(k("CapsLock"), Action::Hypershift);
+        let (mut e, rx) = setup(p);
+        {
+            let mut cfg = e.shared.config.write().unwrap();
+            let s = &mut cfg.scimitar.profiles[0];
+            s.keys.insert(k("1"), Action::Keys(vec![k("F9")]));
+            s.hypershift.insert(k("2"), Action::Keys(vec![k("F10")]));
+        }
+        // Same key code, different device, different binding.
+        e.handle(O, k("1"), KeyState::Down);
+        e.handle(S, k("1"), KeyState::Down);
+        e.handle(S, k("1"), KeyState::Up);
+        e.handle(O, k("1"), KeyState::Up);
+        assert_eq!(
+            drain(&rx),
+            vec![(k("F1"), KeyState::Down), (k("F9"), KeyState::Down), (k("F9"), KeyState::Up), (k("F1"), KeyState::Up)]
+        );
+        // Orbweaver Hypershift doesn't shift the Scimitar.
+        e.handle(O, k("CapsLock"), KeyState::Down);
+        assert!(e.shared.hypershift_active[O.index()].load(Ordering::Relaxed));
+        assert!(!e.shared.hypershift_active[S.index()].load(Ordering::Relaxed));
+        e.handle(S, k("2"), KeyState::Down);
+        e.handle(S, k("2"), KeyState::Up);
+        assert_eq!(drain(&rx), vec![(k("2"), KeyState::Down), (k("2"), KeyState::Up)]);
+        assert_eq!(e.shared.last_pressed.lock().unwrap().map(|(d, _, _)| d), Some(S));
     }
 }

@@ -1,7 +1,7 @@
 //! Keybind editor. Edits apply to the running remapper immediately and are
 //! auto-saved to the config file.
 
-use crate::config::{Action, MacroStep, Profile};
+use crate::config::{Action, DeviceConfig, DeviceKind, MacroStep, Profile};
 use crate::engine::Shared;
 use crate::keys::Key;
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
@@ -26,13 +26,41 @@ const THUMB: [(&str, &str); 6] = [
     ("Bar", "Space"),
 ];
 
+/// Corsair Scimitar side panel, 3 columns x 4 rows: (label, default key name).
+const SCIMITAR: [[(&str, &str); 3]; 4] = [
+    [("1", "1"), ("2", "2"), ("3", "3")],
+    [("4", "4"), ("5", "5"), ("6", "6")],
+    [("7", "7"), ("8", "8"), ("9", "9")],
+    [("10", "0"), ("11", "Minus"), ("12", "Equal")],
+];
+
 fn k(n: &str) -> Key {
     Key::from_name(n).expect("layout key")
 }
 
-/// The 20 main keys in order 01..20.
-fn grid_keys() -> Vec<(&'static str, Key)> {
-    GRID.iter().flatten().map(|&(l, n)| (l, k(n))).collect()
+/// The main keys quick map walks through: Orbweaver 01..20, Scimitar 1..12.
+fn grid_keys(dev: DeviceKind) -> Vec<(&'static str, Key)> {
+    match dev {
+        DeviceKind::Orbweaver => GRID.iter().flatten().map(|&(l, n)| (l, k(n))).collect(),
+        DeviceKind::Scimitar => SCIMITAR.iter().flatten().map(|&(l, n)| (l, k(n))).collect(),
+    }
+}
+
+/// Every key drawn on the device's layout.
+fn layout_keys(dev: DeviceKind) -> Vec<(&'static str, Key)> {
+    let mut v = grid_keys(dev);
+    if dev == DeviceKind::Orbweaver {
+        v.extend(THUMB.iter().map(|&(l, n)| (l, k(n))));
+    }
+    v
+}
+
+/// What the device's main keys are called in the UI.
+fn unit(dev: DeviceKind) -> &'static str {
+    match dev {
+        DeviceKind::Orbweaver => "Key",
+        DeviceKind::Scimitar => "Button",
+    }
 }
 
 fn mods_to_keys(m: egui::Modifiers) -> Vec<Key> {
@@ -97,20 +125,14 @@ enum QmCmd {
     Finish(bool),
 }
 
-fn label_for(key: Key) -> String {
-    for row in GRID {
-        for (l, n) in row {
-            if k(n) == key {
-                return format!("Key {l}");
-            }
-        }
+fn label_for(dev: DeviceKind, key: Key) -> String {
+    if let Some((l, _)) = grid_keys(dev).into_iter().find(|g| g.1 == key) {
+        return format!("{} {l}", unit(dev));
     }
-    for (l, n) in THUMB {
-        if k(n) == key {
-            return l.to_string();
-        }
+    if let Some((l, _)) = layout_keys(dev).into_iter().find(|g| g.1 == key) {
+        return l.to_string();
     }
-    format!("Key sending {key}")
+    format!("{} sending {key}", unit(dev))
 }
 
 /// Compact key name for the keypad buttons ("Ctrl" rather than "LeftCtrl").
@@ -179,6 +201,8 @@ impl Kind {
 pub struct App {
     shared: Arc<Shared>,
     path: PathBuf,
+    /// The device tab being edited.
+    device: DeviceKind,
     selected: Key,
     shift_layer: bool,
     follow_presses: bool,
@@ -197,6 +221,7 @@ impl App {
         App {
             shared,
             path,
+            device: DeviceKind::Orbweaver,
             selected: k("Grave"),
             shift_layer: false,
             follow_presses: true,
@@ -210,12 +235,34 @@ impl App {
         }
     }
 
+    fn switch_device(&mut self, dev: DeviceKind) {
+        if self.device != dev {
+            self.device = dev;
+            self.selected = grid_keys(dev)[0].1;
+            self.recording = false;
+            self.rename = None;
+        }
+    }
+
+    /// Read access to the settings of the device being edited.
+    fn dev_cfg<R>(&self, f: impl FnOnce(&DeviceConfig) -> R) -> R {
+        f(self.shared.config.read().unwrap().device(self.device))
+    }
+
+    fn dev_cfg_mut<R>(&self, f: impl FnOnce(&mut DeviceConfig) -> R) -> R {
+        f(self.shared.config.write().unwrap().device_mut(self.device))
+    }
+
+    fn profile_names(&self) -> Vec<String> {
+        self.dev_cfg(|c| c.profiles.iter().map(|p| p.name.clone()).collect())
+    }
+
     fn start_quickmap(&mut self) {
-        let snapshot = {
-            let cfg = self.shared.config.read().unwrap();
+        let shift = self.shift_layer;
+        let snapshot = self.dev_cfg(|cfg| {
             let p = &cfg.profiles[cfg.active_index()];
-            if self.shift_layer { p.hypershift.clone() } else { p.keys.clone() }
-        };
+            if shift { p.hypershift.clone() } else { p.keys.clone() }
+        });
         self.shared.capture.store(true, Ordering::Relaxed);
         self.recording = false;
         self.rename = None;
@@ -227,11 +274,11 @@ impl App {
             seen_presses: self.shared.press_counter.load(Ordering::Relaxed),
             mapped: 0,
         });
-        self.selected = grid_keys()[0].1;
+        self.selected = grid_keys(self.device)[0].1;
     }
 
     fn quickmap_cmd(&mut self, cmd: QmCmd) {
-        let grid = grid_keys();
+        let grid = grid_keys(self.device);
         let Some(qm) = &self.quickmap else { return };
         let index = qm.index;
         let key = grid[index].1;
@@ -275,7 +322,8 @@ impl App {
 
     /// Read keyboard and device input while quick map is active.
     fn quickmap_input(&mut self, ctx: &egui::Context) {
-        let grid = grid_keys();
+        let dev = self.device;
+        let grid = grid_keys(dev);
         let counter = self.shared.press_counter.load(Ordering::Relaxed);
         let last = *self.shared.last_pressed.lock().unwrap();
         let Some(qm) = &mut self.quickmap else { return };
@@ -289,10 +337,10 @@ impl App {
 
         let mut cmd = None;
 
-        // Orbweaver: the highlighted key skips, another main key jumps to it.
+        // Device: the highlighted key skips, another main key jumps to it.
         if counter != qm.seen_presses {
             qm.seen_presses = counter;
-            if let Some((key, _)) = last {
+            if let Some((_, key, _)) = last.filter(|l| l.0 == dev) {
                 if key == grid[qm.index].1 {
                     cmd = Some(QmCmd::Goto(qm.index + 1));
                 } else if let Some(i) = grid.iter().position(|g| g.1 == key) {
@@ -332,7 +380,8 @@ impl App {
     }
 
     fn quickmap_panel(&mut self, ui: &mut egui::Ui) {
-        let grid = grid_keys();
+        let dev = self.device;
+        let grid = grid_keys(dev);
         let Some(qm) = &self.quickmap else { return };
         let (label, key) = grid[qm.index];
         let index = qm.index;
@@ -340,17 +389,22 @@ impl App {
 
         ui.heading("Quick map");
         ui.label(format!(
-            "Key {} of {} · {} layer",
+            "{} {} of {} · {} layer",
+            unit(dev),
             index + 1,
             grid.len(),
             if self.shift_layer { "Hypershift" } else { "Base" }
         ));
         ui.add_space(16.0);
-        ui.label(RichText::new(format!("Key {label}")).size(40.0).strong().color(Color32::from_rgb(255, 160, 40)));
+        ui.label(RichText::new(format!("{} {label}", unit(dev))).size(40.0).strong().color(Color32::from_rgb(255, 160, 40)));
         ui.label(format!("Currently: {current}"));
         ui.add_space(16.0);
         ui.label("Press a key or combo on your keyboard to map it here.");
-        ui.label("Press this key on the Orbweaver to skip it, or another Orbweaver key to jump to it.");
+        ui.label(format!(
+            "Press this {0} on the {1} to skip it, or another {1} {0} to jump to it.",
+            unit(dev).to_lowercase(),
+            dev.name()
+        ));
         ui.add_space(16.0);
 
         let mut cmd = None;
@@ -384,15 +438,18 @@ impl App {
     }
 
     fn with_profile<R>(&self, f: impl FnOnce(&mut Profile) -> R) -> R {
-        let mut cfg = self.shared.config.write().unwrap();
-        let i = cfg.active_index();
-        f(&mut cfg.profiles[i])
+        self.dev_cfg_mut(|cfg| {
+            let i = cfg.active_index();
+            f(&mut cfg.profiles[i])
+        })
     }
 
     fn binding(&self, key: Key) -> Option<Action> {
-        let cfg = self.shared.config.read().unwrap();
-        let p = cfg.active()?;
-        if self.shift_layer { p.hypershift.get(&key) } else { p.keys.get(&key) }.cloned()
+        let shift = self.shift_layer;
+        self.dev_cfg(|cfg| {
+            let p = cfg.active()?;
+            if shift { p.hypershift.get(&key) } else { p.keys.get(&key) }.cloned()
+        })
     }
 
     fn set_binding(&mut self, key: Key, a: Option<Action>) {
@@ -411,11 +468,16 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading("orbmap");
             ui.separator();
+            for dev in DeviceKind::ALL {
+                let tab = RichText::new(dev.name()).size(16.0).strong();
+                if ui.selectable_label(self.device == dev, tab).clicked() {
+                    self.switch_device(dev);
+                }
+            }
+            ui.separator();
             ui.label("Profile:");
-            let (names, active) = {
-                let c = self.shared.config.read().unwrap();
-                (c.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), c.active_profile.clone())
-            };
+            let names = self.profile_names();
+            let active = self.dev_cfg(|c| c.active_profile.clone());
             let mut chosen = active.clone();
             egui::ComboBox::from_id_salt("profile")
                 .selected_text(&active)
@@ -425,7 +487,7 @@ impl App {
                     }
                 });
             if chosen != active {
-                self.shared.config.write().unwrap().active_profile = chosen;
+                self.dev_cfg_mut(|c| c.active_profile = chosen);
                 self.dirty();
             }
 
@@ -435,7 +497,8 @@ impl App {
                 if done {
                     let new = buf.trim().to_string();
                     self.rename = None;
-                    let mut c = self.shared.config.write().unwrap();
+                    let mut cfg = self.shared.config.write().unwrap();
+                    let c = cfg.device_mut(self.device);
                     if !new.is_empty() && !c.profiles.iter().any(|p| p.name == new) {
                         let old = c.active_profile.clone();
                         let i = c.active_index();
@@ -449,7 +512,7 @@ impl App {
                                 }
                             }
                         }
-                        drop(c);
+                        drop(cfg);
                         self.dirty();
                     }
                 } else if ui.button("Cancel").clicked() {
@@ -466,11 +529,11 @@ impl App {
                     self.add_profile(Some(active.clone()));
                 }
                 if ui.add_enabled(names.len() > 1, egui::Button::new("Delete")).clicked() {
-                    let mut c = self.shared.config.write().unwrap();
-                    let i = c.active_index();
-                    c.profiles.remove(i);
-                    c.normalize();
-                    drop(c);
+                    self.dev_cfg_mut(|c| {
+                        let i = c.active_index();
+                        c.profiles.remove(i);
+                        c.normalize();
+                    });
                     self.dirty();
                 }
             }
@@ -478,7 +541,8 @@ impl App {
     }
 
     fn add_profile(&mut self, copy_of: Option<String>) {
-        let mut c = self.shared.config.write().unwrap();
+        let mut cfg = self.shared.config.write().unwrap();
+        let c = cfg.device_mut(self.device);
         let mut n = c.profiles.len() + 1;
         let name = loop {
             let cand = format!("Profile {n}");
@@ -494,7 +558,7 @@ impl App {
         p.name = name.clone();
         c.profiles.push(p);
         c.active_profile = name;
-        drop(c);
+        drop(cfg);
         self.dirty();
     }
 
@@ -505,7 +569,7 @@ impl App {
             .last_pressed
             .lock()
             .unwrap()
-            .map_or(false, |(lk, at)| lk == key && at.elapsed() < Duration::from_millis(400));
+            .map_or(false, |(d, lk, at)| d == self.device && lk == key && at.elapsed() < Duration::from_millis(400));
         let text = format!("{label}\n{}", summary(a.as_ref()));
         let mut b = egui::Button::new(RichText::new(text).size(12.0)).min_size(size);
         if a.is_some() {
@@ -528,7 +592,7 @@ impl App {
         }
         if resp.clicked() {
             if self.quickmap.is_some() {
-                if let Some(i) = grid_keys().iter().position(|g| g.1 == key) {
+                if let Some(i) = grid_keys(self.device).iter().position(|g| g.1 == key) {
                     self.quickmap_cmd(QmCmd::Goto(i));
                 }
             } else {
@@ -547,11 +611,23 @@ impl App {
             });
         });
         ui.add_space(4.0);
+        let dev = self.device;
+        let grid = grid_keys(dev);
         if idle {
-            let b = egui::Button::new(RichText::new("⚡ Quick map keys 01–20").strong()).min_size(Vec2::new(200.0, 28.0));
+            let text = format!(
+                "⚡ Quick map {}s {}–{}",
+                unit(dev).to_lowercase(),
+                grid[0].0,
+                grid[grid.len() - 1].0
+            );
+            let b = egui::Button::new(RichText::new(text).strong()).min_size(Vec2::new(200.0, 28.0));
             if ui
                 .add(b)
-                .on_hover_text("Steps through the 20 main keys; press a key on your keyboard to map each one")
+                .on_hover_text(format!(
+                    "Steps through the {} main {}s; press a key on your keyboard to map each one",
+                    grid.len(),
+                    unit(dev).to_lowercase()
+                ))
                 .clicked()
             {
                 self.start_quickmap();
@@ -561,6 +637,38 @@ impl App {
         }
         ui.add_space(8.0);
         let sz = Vec2::new(86.0, 52.0);
+        if dev == DeviceKind::Scimitar {
+            self.scimitar_layout(ui, sz);
+        } else {
+            self.orbweaver_layout(ui, sz);
+        }
+
+        ui.add_space(12.0);
+        ui.checkbox(&mut self.follow_presses, "Select a key by pressing it on the device");
+        let mut enabled = self.shared.enabled.load(Ordering::Relaxed);
+        if ui.checkbox(&mut enabled, "Remapping enabled").changed() {
+            self.shared.enabled.store(enabled, Ordering::Relaxed);
+        }
+    }
+
+    fn scimitar_layout(&mut self, ui: &mut egui::Ui, sz: Vec2) {
+        ui.label("Side panel");
+        for row in SCIMITAR {
+            ui.horizontal(|ui| {
+                for (l, n) in row {
+                    self.key_button(ui, l, k(n), sz);
+                }
+            });
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new("Left/right click, the wheel and the DPI buttons are handled by the mouse itself.")
+                .weak()
+                .size(11.0),
+        );
+    }
+
+    fn orbweaver_layout(&mut self, ui: &mut egui::Ui, sz: Vec2) {
         for row in GRID {
             ui.horizontal(|ui| {
                 for (l, n) in row {
@@ -589,20 +697,13 @@ impl App {
             });
         });
         self.key_button(ui, THUMB[5].0, k(THUMB[5].1), Vec2::new(sz.x * 2.0, sz.y));
-
-        ui.add_space(12.0);
-        ui.checkbox(&mut self.follow_presses, "Select a key by pressing it on the device");
-        let mut enabled = self.shared.enabled.load(Ordering::Relaxed);
-        if ui.checkbox(&mut enabled, "Remapping enabled").changed() {
-            self.shared.enabled.store(enabled, Ordering::Relaxed);
-        }
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
         let key = self.selected;
         ui.heading(format!(
             "{} {}",
-            label_for(key),
+            label_for(self.device, key),
             if self.shift_layer { "(Hypershift)" } else { "" }
         ));
         ui.label(RichText::new(format!("Device sends: {key}")).weak());
@@ -624,9 +725,7 @@ impl App {
                 Kind::Macro => Some(Action::Macro(vec![])),
                 Kind::Hypershift => Some(Action::Hypershift),
                 Kind::NextProfile => Some(Action::NextProfile),
-                Kind::Profile => Some(Action::Profile(
-                    self.shared.config.read().unwrap().profiles[0].name.clone(),
-                )),
+                Kind::Profile => Some(Action::Profile(self.profile_names()[0].clone())),
             };
             self.recording = false;
         }
@@ -649,8 +748,7 @@ impl App {
                 ui.label("Cycles to the next profile.");
             }
             Some(Action::Profile(name)) => {
-                let names: Vec<String> =
-                    self.shared.config.read().unwrap().profiles.iter().map(|p| p.name.clone()).collect();
+                let names = self.profile_names();
                 egui::ComboBox::from_id_salt("target_profile")
                     .selected_text(name.as_str())
                     .show_ui(ui, |ui| {
@@ -715,14 +813,13 @@ impl App {
     }
 
     fn other_keys(&mut self, ui: &mut egui::Ui) {
-        // Keys bound in the config that aren't on the layout (e.g. other devices).
-        let known: Vec<Key> = GRID.iter().flatten().chain(THUMB.iter()).map(|(_, n)| k(n)).collect();
-        let extra: Vec<Key> = {
-            let c = self.shared.config.read().unwrap();
+        // Keys bound in the config that aren't on the layout.
+        let known: Vec<Key> = layout_keys(self.device).into_iter().map(|(_, k)| k).collect();
+        let extra: Vec<Key> = self.dev_cfg(|c| {
             c.active()
                 .map(|p| p.keys.keys().chain(p.hypershift.keys()).copied().filter(|k| !known.contains(k)).collect())
                 .unwrap_or_default()
-        };
+        });
         if !extra.is_empty() {
             ui.separator();
             ui.label("Other bound keys:");
@@ -867,7 +964,9 @@ impl eframe::App for App {
         } else if n != self.seen_presses {
             self.seen_presses = n;
             if self.follow_presses && !self.recording {
-                if let Some((key, _)) = *self.shared.last_pressed.lock().unwrap() {
+                let last = *self.shared.last_pressed.lock().unwrap();
+                if let Some((dev, key, _)) = last {
+                    self.switch_device(dev);
                     self.selected = key;
                 }
             }
@@ -882,8 +981,10 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(self.shared.status());
-                if self.shared.hypershift_active.load(Ordering::Relaxed) {
-                    ui.colored_label(Color32::YELLOW, "HYPERSHIFT");
+                for dev in DeviceKind::ALL {
+                    if self.shared.hypershift_active[dev.index()].load(Ordering::Relaxed) {
+                        ui.colored_label(Color32::YELLOW, format!("{} HYPERSHIFT", dev.name()));
+                    }
                 }
                 if let Some((msg, at)) = &self.notice {
                     if at.elapsed() < Duration::from_secs(6) {
@@ -929,7 +1030,7 @@ impl eframe::App for App {
 pub fn run(shared: Arc<Shared>, path: PathBuf) -> anyhow::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("orbmap — Orbweaver keybinds")
+            .with_title("orbmap — keybinds")
             .with_inner_size([1000.0, 620.0]),
         ..Default::default()
     };

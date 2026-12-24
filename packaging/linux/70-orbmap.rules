@@ -1,7 +1,11 @@
-# Let the logged-in user use the Orbweaver Chroma and create virtual input
-# devices, so orbmap does not need root.
+# Let the logged-in user use the Orbweaver Chroma and Corsair Scimitar and create
+# virtual input devices, so orbmap does not need root.
 # Install:  sudo cp 70-orbmap.rules /etc/udev/rules.d/ && sudo udevadm control --reload && sudo udevadm trigger
 # (Must sort before 73-seat-late.rules for uaccess to apply — hence "70-".)
 
+# Razer Orbweaver Chroma
 SUBSYSTEM=="input", ATTRS{idVendor}=="1532", ATTRS{idProduct}=="0207", TAG+="uaccess"
+# Corsair Scimitar RGB / Pro RGB / RGB Elite / Elite Wireless / Elite
+SUBSYSTEM=="input", ATTRS{idVendor}=="1b1c", ATTRS{idProduct}=="1b1e|1b3e|1b8b|1bdb|1bdc|2b22", TAG+="uaccess"
+
 KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

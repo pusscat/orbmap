@@ -3,6 +3,7 @@
 //! and swallow their input. interception.dll is loaded at runtime so the app
 //! still starts (and can explain what's missing) when it isn't installed.
 
+use crate::config::DeviceKind;
 use crate::engine::{spawn_engine, spawn_output, KeyState, Output, Shared};
 use crate::keys::{Key, MOUSE_BACK, MOUSE_FORWARD, MOUSE_LEFT, MOUSE_MIDDLE, MOUSE_RIGHT};
 use anyhow::{anyhow, Result};
@@ -94,9 +95,20 @@ unsafe extern "C" fn is_keyboard(device: i32) -> i32 {
     (1..=MAX_KEYBOARD).contains(&device) as i32
 }
 
-fn matches(hwid: &str, ids: &[(u16, u16)]) -> bool {
+/// Which configured device type a hardware id belongs to.
+fn matches(hwid: &str, ids: &[(u16, u16, DeviceKind)]) -> Option<DeviceKind> {
     let h = hwid.to_ascii_uppercase();
-    ids.iter().any(|(v, p)| h.contains(&format!("VID_{v:04X}&PID_{p:04X}")))
+    ids.iter()
+        .find(|(v, p, _)| h.contains(&format!("VID_{v:04X}&PID_{p:04X}")))
+        .map(|&(_, _, k)| k)
+}
+
+fn active_status(seen: &[Option<i32>; 2]) -> String {
+    let parts: Vec<String> = DeviceKind::ALL
+        .into_iter()
+        .filter_map(|k| seen[k.index()].map(|d| format!("{} (keyboard #{d})", k.name())))
+        .collect();
+    format!("Remapping active: {}", parts.join(", "))
 }
 
 struct WinOutput {
@@ -157,12 +169,14 @@ pub fn start(shared: Arc<Shared>) -> Result<()> {
     let out = spawn_output(WinOutput { api: api.clone(), ctx: out_ctx, device: device.clone() });
     let input = spawn_engine(shared.clone(), out);
 
-    shared.set_status("Waiting for device (press a key on it)");
+    shared.set_status("Waiting for a device (press a key on it)");
     std::thread::Builder::new().name("orbmap-capture".into()).spawn(move || {
         let ctx = in_ctx;
         unsafe { (api.set_filter)(ctx.0, is_keyboard, FILTER_KEY_ALL) };
-        // device index -> (is target, checked at)
-        let mut cache: HashMap<i32, (bool, Instant)> = HashMap::new();
+        // device index -> (device type, checked at)
+        let mut cache: HashMap<i32, (Option<DeviceKind>, Instant)> = HashMap::new();
+        // Interception device index last seen for each device type.
+        let mut seen: [Option<i32>; 2] = [None; 2];
         loop {
             let dev = unsafe { (api.wait_with_timeout)(ctx.0, 1000) };
             if dev <= 0 {
@@ -180,23 +194,29 @@ pub fn start(shared: Arc<Shared>) -> Result<()> {
             let target = match cache.get(&dev) {
                 Some(&(t, at)) if at.elapsed() < Duration::from_secs(5) => t,
                 _ => {
-                    let ids = shared.config.read().unwrap().device_ids();
+                    let ids = shared.config.read().unwrap().all_ids();
                     let t = matches(&api.hardware_id(&ctx, dev), &ids);
                     cache.insert(dev, (t, Instant::now()));
                     t
                 }
             };
-            if !target || s.state & KEY_E1 != 0 {
+            let Some(kind) = target else {
+                pass(&s);
+                continue;
+            };
+            if s.state & KEY_E1 != 0 {
                 pass(&s);
                 continue;
             }
             match Key::from_win(s.code, s.state & KEY_E0 != 0) {
                 Some(k) => {
-                    if device.swap(dev, Ordering::Relaxed) != dev || shared.status().starts_with("Waiting") {
-                        shared.set_status(format!("Remapping active (keyboard #{dev})"));
+                    device.store(dev, Ordering::Relaxed);
+                    if seen[kind.index()] != Some(dev) {
+                        seen[kind.index()] = Some(dev);
+                        shared.set_status(active_status(&seen));
                     }
                     let st = if s.state & KEY_UP != 0 { KeyState::Up } else { KeyState::Down };
-                    if input.send((k, st)).is_err() {
+                    if input.send((kind, k, st)).is_err() {
                         pass(&s);
                     }
                 }
@@ -210,10 +230,14 @@ pub fn start(shared: Arc<Shared>) -> Result<()> {
 pub fn list_devices() -> Result<()> {
     let api = Api::load()?;
     let ctx = api.context()?;
+    let ids = crate::config::Config::default().all_ids();
     for dev in 1..=MAX_KEYBOARD {
         let id = api.hardware_id(&ctx, dev);
         if !id.is_empty() {
-            println!("keyboard #{dev}: {id}");
+            match matches(&id, &ids) {
+                Some(k) => println!("keyboard #{dev}: {id}  <- {}", k.name()),
+                None => println!("keyboard #{dev}: {id}"),
+            }
         }
     }
     Ok(())

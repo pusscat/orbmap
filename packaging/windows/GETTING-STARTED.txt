@@ -1,7 +1,8 @@
 orbmap for Windows (x64)
 ========================
 
-1. Quit or uninstall Razer Synapse, so it and orbmap don't both remap keys.
+1. Quit or uninstall Razer Synapse and Corsair iCUE, so they and orbmap don't
+   both remap keys.
 
 2. Install the Interception driver (one time; needs admin and a reboot):
      - Download Interception.zip from
@@ -11,7 +12,8 @@ orbmap for Windows (x64)
      - Reboot.
 
 3. Run orbmap.exe (keep interception.dll in the same folder).
-   Press a key on the Orbweaver; the status bar should say "Remapping active".
+   Press a key on the Orbweaver or a Scimitar side button; the status bar
+   should say "Remapping active".
 
 To start at login: Win+R, type shell:startup, and create a shortcut there to
    "<this folder>\orbmap.exe" run

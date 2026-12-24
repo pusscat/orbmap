@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 const USAGE: &str = "\
-orbmap — keybind remapper for the Razer Orbweaver Chroma
+orbmap — keybind remapper for the Razer Orbweaver Chroma and Corsair Scimitar
 
 USAGE:
     orbmap [--config PATH]            open the keybind editor (remaps while open)
